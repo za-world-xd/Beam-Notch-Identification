@@ -1,0 +1,19 @@
+[client]
+toolbarMode = "minimal"
+
+[theme]
+base = "dark"
+primaryColor = "#5e6ad2"
+backgroundColor = "#09090b"
+secondaryBackgroundColor = "#18181b"
+textColor = "#fafafa"
+dataframeBorderColor = "#2a2a2e"
+dataframeHeaderBackgroundColor = "#111114"
+dataframeHeaderTextColor = "#a1a1aa"
+font = "JetBrains Mono:https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap,monospace"
+headingFont = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap,sans-serif"
+
+[theme.sidebar]
+backgroundColor = "#111114"
+secondaryBackgroundColor = "#18181b"
+textColor = "#fafafa"
