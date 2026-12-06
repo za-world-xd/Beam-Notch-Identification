@@ -9,9 +9,9 @@ Dependencies:
 """
 
 from dataclasses import dataclass
-from datetime import datetime
 from decimal import Decimal
 from html import escape
+from importlib import import_module
 from pathlib import Path
 import io
 import json
@@ -459,6 +459,10 @@ THEME_CSS = """
     font-family: var(--font-data);
     font-variant-numeric: tabular-nums;
 }
+.stApp button[aria-label="Download as CSV"],
+.stApp .modebar-btn[data-title^="Download plot"] {
+    display: none;
+}
 
 @media (max-width: 64rem) {
     .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -792,9 +796,9 @@ SCREENS = {
     "Overview & Benchmark": "Cantilever notch identification · specimen, benchmarks, and validation.",
     "Beam & Notch Physics": "Reported specimen, local flexibility, and five-mode reference.",
     "Dual-Pulse Signals": "Inspect paired S1–S3 traces and the withheld R channel.",
-    "Two-Stage PINN Solver": "Inspect recorded frequency decisions, refinement, and independent validation.",
+    "Recorded Estimation Results": "Inspect reported frequency decisions, waveform refinement, and independent validation.",
     "ANSYS & Mesh Verification": "Review finite-element convergence, modal shifts, and solver checks.",
-    "Run Audit Log": "Review, compare, and export diagnostics loaded in this session.",
+    "Study Scope": "Review calibration, repeatability, and the limits of the numerical study.",
 }
 
 
@@ -814,7 +818,7 @@ def render_page_header(screen_name: str) -> None:
     )
 
 
-def parse_records_upload(uploaded_file) -> list[dict]:
+def parse_records_upload(uploaded_file, existing_records=()) -> list[dict]:
     filename = uploaded_file.name.lower()
     content = uploaded_file.getvalue()
 
@@ -856,7 +860,7 @@ def parse_records_upload(uploaded_file) -> list[dict]:
     )
     existing_ids = {
         str(record.get("case_id", "")).strip()
-        for record in st.session_state.database_records
+        for record in existing_records
     }
     imported_ids = set()
     normalized_rows = []
@@ -921,20 +925,13 @@ def report_frame(number: int) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=columns)
 
 
-def show_report_table(number: int, *, heading: bool = True, key_prefix: str = "") -> None:
+def show_report_table(number: int, *, heading: bool = True) -> None:
     title, pages, _, _ = REPORT_TABLES[number]
     if heading:
         st.markdown(f"## {title}")
     frame = report_frame(number)
     render_dataframe(frame, report_precision=True)
     st.caption(f"Final report · Table {number} · PDF {pages}")
-    st.download_button(
-        f"Download Table {number} (CSV)",
-        data=frame.to_csv(index=False),
-        file_name=f"beam_report_table_{number:02}.csv",
-        mime="text/csv",
-        key=f"{key_prefix}download_report_table_{number}",
-    )
 
 
 def select_report_table(numbers: tuple[int, ...], *, key: str) -> None:
@@ -944,7 +941,7 @@ def select_report_table(numbers: tuple[int, ...], *, key: str) -> None:
         format_func=lambda number: f"{number}. {REPORT_TABLES[number][0]}",
         key=key,
     )
-    show_report_table(number, heading=False, key_prefix=f"{key}_")
+    show_report_table(number, heading=False)
 
 
 def show_report_figure(number: int, caption: str) -> None:
@@ -993,11 +990,10 @@ NOISE_LEVELS = (0, 1, 5)
 PULSES = (1, 80)
 ESTIMATION_METHODS = ("Frequency Fit Only", "Mechanical Waveform Fit", "PINN Waveform Fit")
 SIGNAL_FIELDS = ("case_id", "pulse_ms", "noise_pct", "time_ms", *SENSOR_CHANNELS)
-AUDIT_FIELDS = (
-    "run_id", "timestamp", "case_id", "noise_pct", "seed", "method", "classification",
-    "est_x_mm", "est_d_mm", "score_J", "err_R_1ms_pct", "err_R_80ms_pct", "retained_stage",
-    "source",
-)
+MODEL_BACKENDS = {
+    ESTIMATION_METHODS[1]: "run_mechanical",
+    ESTIMATION_METHODS[2]: "run_pinn",
+}
 REPORT_BENCHMARK = {
     (case_id, 5): (row[2], row[3], row[4], row[5])
     for case_id, row in zip(
@@ -1076,7 +1072,7 @@ def show_benchmark_matrix(noise: int, statuses: list[str]) -> None:
 def show_engineering_figure(fig: go.Figure, key: str) -> None:
     st.plotly_chart(
         fig, key=key, width="stretch", theme=None,
-        config={"displaylogo": False, "toImageButtonOptions": {"format": "svg", "filename": key}},
+        config={"displaylogo": False, "modeBarButtonsToRemove": ["toImage"]},
     )
 
 
@@ -1368,6 +1364,10 @@ def parse_signal_upload(uploaded_file) -> pd.DataFrame:
         frame = pd.read_csv(io.BytesIO(content))
     else:
         raise ValueError("Choose CSV or JSON.")
+    return normalize_signal_records(frame)
+
+
+def normalize_signal_records(frame: pd.DataFrame) -> pd.DataFrame:
     required = set(SIGNAL_FIELDS) - {"R"}
     missing = required - set(frame.columns)
     if missing or frame.empty:
@@ -1427,12 +1427,42 @@ def show_signal_pair(pair: pd.DataFrame, upper: float) -> None:
         )
 
 
-def export_payload(frame: pd.DataFrame, stem: str, label: str, *, key: str) -> None:
-    with st.container(horizontal=True):
-        st.download_button(f"Download {label} (CSV)", frame.to_csv(index=False),
-                           f"{stem}.csv", "text/csv", key=f"{key}_csv")
-        st.download_button(f"Download {label} (JSON)", frame.to_json(orient="records", double_precision=15),
-                           f"{stem}.json", "application/json", key=f"{key}_json")
+def run_connected_model(
+    method: str, pair: pd.DataFrame, *, neural_seed: int = 7, backends=None,
+):
+    """Run one model with paired S1–S3 inputs. The caller retains R for validation.
+
+    Supply a module/object with run_mechanical and run_pinn, or provide those
+    functions in notch_models.py. Both receive pulses, case_id, and noise_pct
+    as keyword arguments. PINN also receives neural_seed. Return the adapter's
+    result directly so the frontend does not impose a model output schema.
+    """
+    if method not in MODEL_BACKENDS:
+        raise ValueError("Choose Mechanical Waveform Fit or PINN Waveform Fit.")
+    records = normalize_signal_records(pair)
+    metadata = records[["case_id", "noise_pct"]].drop_duplicates()
+    if len(metadata) != 1:
+        raise ValueError("Supply one paired case and noise condition per model call.")
+    case_id, noise_pct = metadata.iloc[0]
+    fitting = {
+        duration: records.loc[
+            records["pulse_ms"].eq(duration), ["time_ms", *SENSOR_CHANNELS[:3]]
+        ].reset_index(drop=True)
+        for duration in PULSES
+    }
+    if backends is None:
+        try:
+            backends = import_module("notch_models")
+        except ModuleNotFoundError as exc:
+            if exc.name != "notch_models":
+                raise
+            raise RuntimeError("The notch_models adapter is not installed.") from exc
+    name = MODEL_BACKENDS[method]
+    backend = getattr(backends, name, None)
+    if not callable(backend):
+        raise RuntimeError(f"The model adapter must provide {name}().")
+    settings = {"neural_seed": neural_seed} if method == ESTIMATION_METHODS[2] else {}
+    return backend(pulses=fitting, case_id=case_id, noise_pct=int(noise_pct), **settings)
 
 
 def show_method_comparison() -> None:
@@ -1480,11 +1510,9 @@ def screen_overview() -> None:
 def screen_physics() -> None:
     left, right = st.columns([0.8, 1.2])
     with left, st.container(key="panel-studio-physics-controls"):
-        st.markdown("## Notch parameter explorer")
-        x = st.slider("Centre from clamp x (mm)", 50.0, 750.0, 350.0, step=0.5)
-        depth = st.slider("Depth d (mm)", 0.0, 2.25, 1.875, step=0.005, format="%.3f")
-        if depth == 2.25:
-            st.warning("The notch is at the calibrated depth limit of 2.25 mm.")
+        st.markdown("## Reported specimens")
+        case = case_picker("physics_case")
+        x, depth, _ = BENCHMARK_CASES[case]
         st.caption("The rectangular cut is 1 mm along the beam and spans its 25 mm width.")
         show_report_table(3)
         st.markdown("## Sensor topology")
@@ -1495,13 +1523,17 @@ def screen_physics() -> None:
         ), report_precision=True)
         st.caption("Final report · Table 5 and §4.7.")
     with right, st.container(key="panel-studio-physics-plots"):
-        st.markdown("## Active notch geometry")
+        st.markdown("## Selected specimen")
         show_schematic(x, depth, key="explorer_schematic")
         st.markdown("## Local notch section")
         show_engineering_figure(plot_notch_detail(depth), "active-notch-section")
-        st.caption(f"The side view is centred at {x:g} mm from the clamp. The views use different horizontal scales.")
+        if x is None:
+            st.caption("Intact specimen. The full 5 mm thickness is retained.")
+        else:
+            st.caption(f"The side view is centred at {x:g} mm from the clamp. The views use different horizontal scales.")
         st.markdown("## Depth–flexibility calibration")
         show_calibration(depth)
+        st.caption("Fifteen earlier ANSYS simulations at depths of 0.75, 1.50, and 2.25 mm established the calibration samples (§4.7, Appendix C).")
     with st.container(key="panel-studio-physics-modes"):
         st.markdown("## Five-mode reference")
         modes = report_frame(4)
@@ -1518,38 +1550,13 @@ def screen_physics() -> None:
 
 
 def screen_signals() -> None:
-    inspector, sampling, transfer = st.tabs(["Waveforms", "Sampling and noise", "Import / Export"])
+    inspector, sampling = st.tabs(["Recorded waveforms", "Sampling and noise"])
     with inspector, st.container(key="panel-studio-signals-inspector"):
-        uploaded = st.session_state.signal_records
-        available_cases = tuple(BENCHMARK_CASES) + tuple(sorted(set(uploaded["case_id"]) - set(BENCHMARK_CASES)))
-        left, middle, right = st.columns(3)
-        case_id = left.selectbox(
-            "Case", available_cases, index=available_cases.index("350-1.875"),
-            format_func=lambda case: case_label(case) if case in BENCHMARK_CASES else case,
-        )
-        noise = middle.selectbox("Input noise (%)", NOISE_LEVELS, index=1)
-        seed = right.selectbox("Noise preview seed", (7, 19, 31))
-        window = st.radio("Elapsed window", ("First 40 ms", "Full record"), horizontal=True)
-        case_records = uploaded.loc[uploaded["case_id"].eq(case_id)]
-        pair = case_records.loc[case_records["noise_pct"].eq(noise)]
-        if pair.empty and noise and not case_records.loc[case_records["noise_pct"].eq(0)].empty:
-            if st.checkbox("Preview added Gaussian noise from the imported clean pair"):
-                pair = case_records.loc[case_records["noise_pct"].eq(0)].copy()
-                rng = np.random.default_rng(seed)
-                for channel, (_, _, scale) in zip(SENSOR_CHANNELS, SENSOR_LAYOUT, strict=True):
-                    pair[channel] = pair[channel].astype(float) + (noise / 100) * scale * rng.standard_normal(len(pair))
-                st.caption("Preview only. The uploaded file and its recorded results are preserved.")
-        if not pair.empty:
-            show_signal_pair(pair, 40 if window == "First 40 ms" else 500)
-        elif case_id == "350-1.875":
-            st.markdown("## First recorded acceleration")
-            show_recorded_sample()
-            st.caption("This figure uses the tabulated clean sample. Import the paired time series to inspect the full waveforms.")
-            with st.expander("Original waveform figure from the report"):
-                show_report_figure(11, "Original 40 ms view of the S1–S3 fitting traces at 1% noise.")
-        else:
-            st.info("No matching numerical waveform pair is available. Import the record or select the 350 mm × 1.875 mm benchmark at 1% for the report figure.")
-        st.caption("At the reported worked case, clean 80 ms RMS was 0.202 m/s² at S1 and 3.363 m/s² at S3.")
+        st.markdown("## First recorded acceleration")
+        show_recorded_sample()
+        st.caption("The report tabulates the first clean sample for the 350 mm × 1.875 mm case. The published figure below shows the first 40 ms at 1% input noise.")
+        show_report_figure(11, "S1–S3 fitting traces for both pulses at 1% input noise.")
+        st.caption("In the worked case, clean 80 ms RMS acceleration was 0.202 m/s² at S1 and 3.363 m/s² at S3.")
     with sampling, st.container(key="panel-studio-signals-sampling"):
         st.markdown("## Excitation and acquisition")
         show_pulse_profiles()
@@ -1582,67 +1589,20 @@ def screen_signals() -> None:
         show_modal_gain()
         show_report_table(8)
         show_report_table(9)
-    with transfer, st.container(key="panel-studio-signals-transfer"):
-        st.markdown("## Import paired acceleration records")
-        st.caption("CSV or JSON rows: case_id, pulse_ms, noise_pct, time_ms, S1, S2, S3, and optional R. Use acceleration in m/s² and a shared 0.2 ms time grid for both pulses.")
-        upload = st.file_uploader("Paired acceleration file", type=("csv", "json"), key="waveforms_upload")
-        if st.button("Import paired records", type="primary", disabled=upload is None):
-            try:
-                incoming = parse_signal_upload(upload)
-                current = st.session_state.signal_records
-                identity = ["case_id", "noise_pct"]
-                incoming_pairs = pd.MultiIndex.from_frame(incoming[identity])
-                retained = current.loc[~pd.MultiIndex.from_frame(current[identity]).isin(incoming_pairs)]
-                st.session_state.signal_records = pd.concat([retained, incoming], ignore_index=True) if not retained.empty else incoming
-            except (ValueError, TypeError, UnicodeError) as exc:
-                st.error(f"Import failed: {exc}")
-            else:
-                st.success(f"Imported {len(incoming):,} samples. Existing pairs with matching case and noise were replaced.")
-        if not st.session_state.signal_records.empty:
-            export_payload(st.session_state.signal_records, "dual_pulse_records", "paired records", key="signals_export")
-        st.markdown("## Benchmark case records")
-        benchmark = pd.DataFrame(
-            [(case, case_label(case), "Healthy" if x is None else "Damaged", "Verified",
-              depth, x / 800 if x is not None else None, x, status)
-             for case, (x, depth, status) in BENCHMARK_CASES.items()],
-            columns=["case_id", "specimen", "state", "status", "notch_depth_mm", "notch_loc_ratio",
-                     "notch_x_mm", "classification"],
-        )
-        export_payload(benchmark, "report_benchmark_cases", "benchmark cases", key="benchmark_export")
-        with st.expander("Import or export workspace case records"):
-            case_file = st.file_uploader("Case record file", type=("csv", "json"), key="studio_cases_upload")
-            st.caption("Workspace cases use case_id, specimen, state (Healthy or Damaged), and status (Verified or Processed).")
-            if st.button("Import workspace cases", disabled=case_file is None):
-                try:
-                    imported = parse_records_upload(case_file)
-                except (ValueError, TypeError, UnicodeError) as exc:
-                    st.error(f"Import failed: {exc}")
-                else:
-                    st.session_state.database_records.extend(imported)
-                    st.success(f"Imported {len(imported)} workspace cases.")
-            if st.session_state.database_records:
-                workspace = pd.DataFrame(st.session_state.database_records)
-                render_dataframe(workspace)
-                export_payload(workspace, "workspace_cases", "workspace cases", key="workspace_export")
 
-
-def make_report_replay(case: str, noise: int, seed: int, method: str) -> dict:
-    key = (case, noise)
-    x, _, status = BENCHMARK_CASES[case]
-    estimate = REPORT_BENCHMARK.get(key, (None,) * 4) if seed == 7 and method == ESTIMATION_METHODS[2] else (None,) * 4
-    score = None
-    if seed == 7 and case in {"350-1.875", "intact"} and key in REPORT_CANDIDATES:
-        score = REPORT_CANDIDATES[key][0][3]
-        if method == ESTIMATION_METHODS[0] and case == "350-1.875":
-            estimate = (349.693, 1.88019, None, None)
-    errors = REPORT_R_ERRORS.get(key, (None,) * 4) if seed == 7 and method == ESTIMATION_METHODS[2] else (None,) * 4
-    recorded_status = status if seed == 7 or (noise == 1 and case in {"350-1.125", "350-1.875"}) else None
-    now = datetime.now()
-    return dict(zip(AUDIT_FIELDS, (
-        f"REPLAY-{now:%Y%m%d-%H%M%S-%f}", now.isoformat(timespec="seconds"), case, noise, seed, method,
-        recorded_status, estimate[0], 0.0 if x is None and recorded_status else estimate[1],
-        score, errors[0], errors[1], None, "Final report replay",
-    ), strict=True))
+def recorded_diagnostic(case: str, noise: int) -> dict:
+    x, _, classification = BENCHMARK_CASES[case]
+    estimate = REPORT_BENCHMARK.get((case, noise), (None,) * 4)
+    errors = REPORT_R_ERRORS.get((case, noise), (None,) * 4)
+    return {
+        "case_id": case,
+        "noise_pct": noise,
+        "classification": classification,
+        "est_x_mm": estimate[0],
+        "est_d_mm": 0.0 if x is None else estimate[1],
+        "err_R_1ms_pct": errors[0],
+        "err_R_80ms_pct": errors[1],
+    }
 
 
 def show_stage_one(case: str, noise: int) -> None:
@@ -1683,41 +1643,39 @@ def show_stage_one(case: str, noise: int) -> None:
 
 
 def show_stages(run: dict) -> None:
-    case, noise, method = run["case_id"], run["noise_pct"], run["method"]
-    st.markdown("## Recorded decision")
-    classification = run["classification"]
-    if classification:
-        st.html(evidence_badge(classification))
-    else:
-        st.info("The report gives no classification for this seed and case combination.")
-    if run["seed"] != 7:
-        if classification:
-            st.caption("Section 6.12 reports that the classification held across the additional neural initializations. It does not tabulate their individual estimates or losses.")
-        return
+    case, noise = run["case_id"], run["noise_pct"]
+    st.markdown("## Recorded PINN decision")
+    st.html(evidence_badge(run["classification"]))
     show_stage_one(case, noise)
-    if method != ESTIMATION_METHODS[0]:
-        st.markdown("## Stage 2 · Joint waveform refinement")
-        if method == ESTIMATION_METHODS[2] and (case, noise) == ("350-1.125", 1):
-            branches = report_frame(16)
-            branch = st.radio("Inspect diagnostic branch", (1, 2),
-                              format_func=lambda value: f"Branch {value} · ~{350 if value == 1 else 450} mm",
-                              horizontal=True)
-            render_dataframe(branches.loc[branches["Branch"].eq(branch)], report_precision=True)
-            with st.expander("Compare both recorded branches"):
-                show_report_table(16, heading=False)
-        elif run["est_x_mm"] is not None:
-            render_dataframe(pd.DataFrame(
-                [(run["est_x_mm"], run["est_d_mm"])],
-                columns=["Estimated x (mm)", "Estimated d (mm)"],
-            ), report_precision=True)
-            if (case, noise) == ("350-1.875", 1):
-                st.caption("The frequency candidate moved from 349.693 to 349.683 mm; depth changed from 1.88019 to 1.87991 mm.")
-        else:
-            st.caption("The report does not tabulate branch-specific refined parameters for this selection.")
-        st.caption("Local search bounds: ±10 mm in location and ±0.2 mm in depth. Per-run data loss, physics residual, and retained optimizer stage require solver output.")
+    st.markdown("## Stage 2 · Joint waveform refinement")
+    if (case, noise) == ("350-1.125", 1):
+        branches = report_frame(16)
+        branch = st.radio("Inspect diagnostic branch", (1, 2),
+                          format_func=lambda value: f"Branch {value} · ~{350 if value == 1 else 450} mm",
+                          horizontal=True)
+        render_dataframe(branches.loc[branches["Branch"].eq(branch)], report_precision=True)
+        with st.expander("Compare both recorded branches"):
+            show_report_table(16, heading=False)
+    elif run["est_x_mm"] is not None:
+        render_dataframe(pd.DataFrame(
+            [(run["est_x_mm"], run["est_d_mm"])],
+            columns=["Estimated x (mm)", "Estimated d (mm)"],
+        ), report_precision=True)
+        if (case, noise) == ("350-1.875", 1):
+            st.caption("The frequency candidate moved from 349.693 to 349.683 mm; depth changed from 1.88019 to 1.87991 mm.")
+            with st.expander("Recorded loss terms for this fit"):
+                render_dataframe(pd.DataFrame(
+                    [("Data", "0.0001125779821"), ("Physics", "1.515675 × 10⁻¹⁷"),
+                     ("Total with physics weight 10⁶", "0.0001125779972")],
+                    columns=["Loss term", "Reported value"],
+                ))
+                st.caption("Final report · Eq. 44 and §5.11.")
+    else:
+        st.caption("The report does not tabulate branch-specific refined parameters for this selection.")
+    st.caption("Local search bounds: ±10 mm in location and ±0.2 mm in depth.")
     st.markdown("## Stage 3 · Withheld sensor R validation")
     values = (run["err_R_1ms_pct"], run["err_R_80ms_pct"])
-    noisy_errors = REPORT_R_ERRORS.get((case, noise), (None,) * 4)[2:] if method == ESTIMATION_METHODS[2] else (None, None)
+    noisy_errors = REPORT_R_ERRORS.get((case, noise), (None,) * 4)[2:]
     if any(value is not None for value in (*values, *noisy_errors)):
         show_validation_errors(values, noisy_errors)
     if any(value is not None for value in values):
@@ -1733,7 +1691,7 @@ def show_stages(run: dict) -> None:
     for pulse, error in zip(PULSES, noisy_errors, strict=True):
         if error is not None:
             st.caption(f"Reported comparison with noisy R at {pulse} ms: {error:.3f}%.")
-    if method == ESTIMATION_METHODS[2] and (case, noise) == ("350-1.875", 1):
+    if (case, noise) == ("350-1.875", 1):
         with st.expander("Original validation waveform from the report"):
             show_report_figure(12, "Recorded ANSYS reference and fitted acceleration at R for both pulses.")
     with st.expander("Report-level validation comparisons"):
@@ -1741,38 +1699,17 @@ def show_stages(run: dict) -> None:
         show_report_table(19)
 
 
-def screen_solver() -> None:
-    controls, output = st.columns([0.75, 1.25])
-    with controls, st.container(key="panel-studio-solver-controls"):
-        st.markdown("## Diagnostic inputs")
-        target = st.radio("Target source", ("Benchmark case", "Custom target"), horizontal=True)
-        case = case_picker("solver_case") if target == "Benchmark case" else None
-        if case is None:
-            st.number_input("Target centre (mm)", min_value=0.0, max_value=800.0, value=350.0)
-            st.number_input("Target depth (mm)", min_value=0.0, max_value=2.25, value=1.875, step=0.005)
-        noise = st.selectbox("Input noise (%)", NOISE_LEVELS, index=1)
-        method = st.selectbox("Estimation method", ESTIMATION_METHODS, index=2)
-        if method == ESTIMATION_METHODS[2]:
-            seed = st.selectbox("Neural seed", (7, 19, 31))
-            st.number_input("Recorded physics loss weight λₚ", value=1_000_000, disabled=True)
-            st.caption("Report schedule: 40 Adam steps and up to 160 L-BFGS iterations.")
-        else:
-            seed = 7
-        st.caption("Benchmark replay uses recorded evidence. Custom identification will need the live solver.")
-        if st.button("Load report diagnostic", type="primary", disabled=case is None):
-            entry = make_report_replay(case, noise, seed, method)
-            st.session_state.audit_records.append(entry)
-            st.session_state.latest_replay = entry
-    with output, st.container(key="panel-studio-solver-output"):
-        replay = st.session_state.latest_replay
-        if case is None:
-            st.info("Custom target controls are ready for the future solver integration.")
-        elif not replay or (case, noise, seed, method) != (
-            replay["case_id"], replay["noise_pct"], replay["seed"], replay["method"],
-        ):
-            st.info("Load a benchmark diagnostic to inspect its frequency decision, refinement, and validation.")
-        else:
-            show_stages(replay)
+def screen_recorded_results() -> None:
+    with st.container(key="panel-studio-report-selection"):
+        left, right = st.columns(2)
+        with left:
+            case = case_picker("recorded_case")
+        with right:
+            noise = st.selectbox("Reported input noise (%)", NOISE_LEVELS, index=1)
+        st.caption("The primary PINN runs used neural seed 7. Section 6.12 reports repeatability at neural seeds 19 and 31 for the two 350 mm cases.")
+        st.caption("Reported PINN training used 40 Adam steps followed by up to 160 L-BFGS iterations. It retained the parameter set with the lowest training loss, including the initial mechanical fit in that comparison.")
+    with st.container(key="panel-studio-solver-output"):
+        show_stages(recorded_diagnostic(case, noise))
 
 
 def screen_verification() -> None:
@@ -1829,45 +1766,48 @@ def screen_verification() -> None:
             show_report_figure(5, "First bending mode of the deeper notch.")
 
 
-def screen_audit() -> None:
-    with st.container(key="panel-studio-audit"):
-        st.markdown("## Session diagnostics")
-        entries = st.session_state.audit_records
-        if not entries:
-            st.info("Load a diagnostic in Two-Stage PINN Solver to start the session audit.")
-            return
-        frame = pd.DataFrame(entries, columns=AUDIT_FIELDS)
-        render_dataframe(frame, report_precision=True)
-        st.caption("Each row is a report replay initiated in this browser session. Blank fields denote values unavailable from the report.")
-        export_payload(frame, "notch_diagnostics_audit", "audit", key="audit_export")
-        known = {case: x for case, (x, _, _) in BENCHMARK_CASES.items()}
-        paired = frame.assign(known_x_mm=frame["case_id"].map(known)).dropna(subset=["known_x_mm", "est_x_mm"])
-        if not paired.empty:
-            limits = np.array([paired["known_x_mm"].min() - 5, paired["known_x_mm"].max() + 5])
-            fig = go.Figure()
-            fig.add_scatter(x=limits, y=limits + 0.5, mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip")
-            fig.add_scatter(x=limits, y=limits - 0.5, mode="lines", line=dict(width=0), fill="tonexty",
-                            fillcolor="rgba(16, 185, 129, 0.15)", name="±0.5 mm", hoverinfo="skip")
-            fig.add_scatter(x=limits, y=limits, mode="lines", line=dict(color=PLOT_REFERENCE, dash="dash"), name="Parity")
-            fig.add_scatter(x=paired["known_x_mm"], y=paired["est_x_mm"], mode="markers", text=paired["case_id"],
-                            marker=dict(color=PLOT_PRIMARY, size=9), name="Recorded estimate")
-            fig.update_xaxes(title_text="Known location (mm)")
-            fig.update_yaxes(title_text="Estimated location (mm)")
-            st.plotly_chart(clean_plot_layout(fig, height=300), width="stretch", theme=None)
-        with st.expander("Reset session audit"):
-            if st.button("Clear session audit"):
-                st.session_state.audit_records = []
-                st.session_state.latest_replay = None
-                st.rerun()
+def screen_study_scope() -> None:
+    with st.container(key="panel-studio-calibration"):
+        st.markdown("## Calibration")
+        st.markdown(
+            "The flexibility relation was calibrated on 15 earlier ANSYS simulations with notch depths "
+            "of 0.75, 1.50, and 2.25 mm. The relation was fixed before estimating the six notched "
+            "benchmark geometries."
+        )
+        show_report_table(12, heading=False)
+        st.caption("Final report · §4.7, §5.1, and Appendix C.")
+    with st.container(key="panel-studio-repeatability"):
+        st.markdown("## Repeatability")
+        st.markdown(
+            "The 21 PINN trials included 33 fits across branches and neural seeds. Retained neural "
+            "parameters changed in 31 fits. In two intact fits, the initial mechanical prediction had "
+            "the lowest recorded training loss. Reloading the retained parameters reproduced the predictions."
+        )
+        st.markdown(
+            "The study repeated both 350 mm cases at 1% noise with neural seeds 19 and 31 alongside "
+            "seed 7. The acceleration noise was held at seed 7. The deep notch stayed resolved and the "
+            "shallow notch stayed ambiguous. For the deep notch, the location varied by about 0.000015 mm "
+            "and the depth by less than 0.000001 mm."
+        )
+        st.caption("Final report · §6.12 and Appendix C.")
+    with st.container(key="panel-studio-limitations"):
+        st.markdown("## Limits of the numerical study")
+        st.markdown(
+            "The ANSYS study used an ideal clamp, fixed sensor masses, and zero physical damping. "
+            "All six notched geometries had appeared in earlier simulations, so the repeated trials "
+            "measure noise sensitivity on those geometries."
+        )
+        st.markdown(
+            "The report leaves performance on physical beams and other notch geometries for separate "
+            "evaluation. All comparisons used three fitting sensors, S1–S3, with R withheld. "
+            "The effect of using fewer fitting sensors remains untested."
+        )
+        st.caption("Final report · §6.9.")
 
 
 def main() -> None:
-    st.session_state.setdefault("database_records", [])
-    st.session_state.setdefault("signal_records", pd.DataFrame(columns=SIGNAL_FIELDS))
-    st.session_state.setdefault("audit_records", [])
-    st.session_state.setdefault("latest_replay", None)
     screens = (
-        screen_overview, screen_physics, screen_signals, screen_solver, screen_verification, screen_audit,
+        screen_overview, screen_physics, screen_signals, screen_recorded_results, screen_verification, screen_study_scope,
     )
     with st.sidebar:
         st.html(
