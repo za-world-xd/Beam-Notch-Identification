@@ -96,11 +96,6 @@ THEME_CSS = """
 }
 
 .workspace-header {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.875rem 1.5rem;
     padding-bottom: 1.25rem;
     border-bottom: 1px solid var(--border-default);
 }
@@ -120,32 +115,6 @@ THEME_CSS = """
     color: var(--text-secondary);
     font-size: 0.82rem;
 }
-.workspace-status {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.5rem;
-    padding: 0.35rem 0.55rem;
-    border: 1px solid var(--warning-border);
-    border-radius: 6px;
-    background: var(--warning-fill);
-    color: var(--warning);
-    font-size: 0.68rem;
-    font-weight: 600;
-    letter-spacing: 0.045em;
-}
-.workspace-status--report {
-    border-color: var(--healthy-border);
-    background: var(--healthy-fill);
-    color: var(--healthy);
-}
-.workspace-status span {
-    width: 6px;
-    height: 6px;
-    flex: none;
-    border-radius: 50%;
-    background: var(--healthy);
-}
-
 [class*="st-key-panel-"][data-testid="stVerticalBlock"] {
     height: 100%;
     min-width: 0;
@@ -803,16 +772,12 @@ SCREENS = {
 
 
 def render_page_header(screen_name: str) -> None:
-    status = "FINAL REPORT · DIAGNOSTIC STUDIO"
     st.html(
         f"""
         <header class="workspace-header">
-            <div>
-                <div class="breadcrumb">PINN-SHM <span aria-hidden="true">/</span> Workspace</div>
-                <h1>{escape(screen_name)}</h1>
-                <p>{escape(SCREENS[screen_name])}</p>
-            </div>
-            <div class="workspace-status workspace-status--report"><span aria-hidden="true"></span>{status}</div>
+            <div class="breadcrumb">PINN-SHM <span aria-hidden="true">/</span> Workspace</div>
+            <h1>{escape(screen_name)}</h1>
+            <p>{escape(SCREENS[screen_name])}</p>
         </header>
         """
     )
